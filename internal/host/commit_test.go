@@ -27,6 +27,27 @@ func TestCommitHeadroom(t *testing.T) {
 	}
 }
 
+func TestCommitLow(t *testing.T) {
+	const page = 4096
+	for _, tc := range []struct {
+		name               string
+		limit, total, size uint64
+		want               bool
+	}{
+		{"plenty left", 1000, 500, page, false},
+		{"exactly a tenth left", 1000, 900, page, false},
+		{"under a tenth left", 1000, 901, page, true},
+		{"exhausted", 1000, 1000, page, true},
+		{"over the limit", 1000, 1200, page, true},
+		{"unknown limit is not pressure", 0, 0, page, false},
+		{"unknown page size is not pressure", 1000, 999, 0, false},
+	} {
+		if got := commitLow(tc.limit, tc.total, tc.size); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // The real read-only sample: present on Windows, absent elsewhere.
 func TestWindowsCommitAvailableSample(t *testing.T) {
 	got, known := WindowsCommitAvailable()

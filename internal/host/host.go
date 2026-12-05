@@ -37,10 +37,11 @@ var WindowsAvailableMemory = func() uint64 {
 
 // WindowsCommitAvailable returns the bytes Windows can still commit system
 // wide (commit limit minus commit charge) and whether they could be read.
-// It is separate from physical memory: QEMU commits the guest RAM up front,
-// so a host with plenty of free RAM still fails to start a guest when the
-// commit limit is nearly reached. Known with 0 bytes is a real, exhausted
-// headroom; not known leaves the physical sample alone in effect.
+// It is separate from physical memory: QEMU commits guest RAM as the guest
+// uses it, up to the configured memory, so a host with plenty of free RAM can
+// still run out of commit while the guest grows. Known with 0 bytes is a
+// real, exhausted headroom; not known leaves the physical sample alone in
+// effect.
 var WindowsCommitAvailable = windowsCommitAvailable
 
 // commitHeadroom converts GetPerformanceInfo page counts to bytes.
@@ -52,6 +53,13 @@ func commitHeadroom(limitPages, totalPages, pageSize uint64) (uint64, bool) {
 		return 0, true
 	}
 	return (limitPages - totalPages) * pageSize, true
+}
+
+// commitLow is the commit counterpart of low free memory: less than a tenth
+// of the commit limit is left. An unreadable limit is never low.
+func commitLow(limitPages, totalPages, pageSize uint64) bool {
+	headroom, known := commitHeadroom(limitPages, totalPages, pageSize)
+	return known && headroom < limitPages*pageSize/10
 }
 
 var positiveRe = regexp.MustCompile(`^[1-9][0-9]*$`)

@@ -1,0 +1,775 @@
+Commit WHPX guest RAM on demand.
+
+QEMU commits all guest RAM when it allocates it, so Windows charges the
+whole -m size against the system commit limit from the first second, even
+though the 0001 balloon patch returns freed pages' physical memory.
+
+Large RAM blocks are now reserved instead of committed. WHPX leaves them
+unmapped; a guest access exits with an unmapped GPA, and the 2 MiB chunk
+around it is committed and mapped before the vCPU retries. QEMU's own first
+touch commits through a vectored exception handler, and address_space_map()
+commits buffers before Windows I/O uses them, because kernel-mode I/O does
+not fault pages in. Balloon and free page reporting ranges are unmapped and
+decommitted without recommitting, so the commit charge follows guest use
+with -m as the ceiling: a whole chunk is unmapped, while single balloon pages
+become holes in a mapped chunk that are committed and mapped alone on their
+next access. -accel whpx,commit-on-demand=off restores the old allocation.
+
+--- a/accel/stubs/whpx-stub.c
++++ b/accel/stubs/whpx-stub.c
+@@ -16,3 +16,8 @@ int whpx_balloon_mapping(bool add, void *host, uint64_t guest, size_t size)
+ {
+     return -ENOSYS;
+ }
++
++bool whpx_lazy_ram_discard(void *host, size_t size)
++{
++    return false;
++}
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -20,6 +20,10 @@
+ #include "hw/core/boards.h"
+ #include "hw/intc/ioapic.h"
+ #include "qemu/error-report.h"
++#include "qemu/bitmap.h"
++#include "qemu/queue.h"
++#include "qemu/thread.h"
++#include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-visit-common.h"
+@@ -303,6 +307,313 @@ int whpx_balloon_mapping(bool add, void *host, uint64_t guest, size_t size)
+     return 0;
+ }
+ 
++/*
++ * Commit on demand. Large guest RAM blocks are reserved, not committed (see
++ * qemu_win32_lazy_ram_min_size), and stay unmapped until the guest touches
++ * them: the access exits with an unmapped GPA, and whpx_lazy_ram_fault()
++ * commits and maps the surrounding WHPX_LAZY_CHUNK before the vCPU retries.
++ * Pages the balloon or free page reporting hands back are unmapped and
++ * decommitted again, so the Windows commit charge follows what the guest uses,
++ * with -m as the ceiling.
++ */
++#define WHPX_LAZY_CHUNK (2 * MiB)
++#define WHPX_LAZY_MIN_RAM (64 * MiB)
++
++typedef struct WhpxLazySection {
++    hwaddr start;
++    uint64_t size;
++    uint8_t *host;
++    bool writable;
++    /* Chunks mapped into the partition, counted from start aligned down. */
++    unsigned long *mapped;
++    /* Pages of mapped chunks that were unmapped again, counted from start. */
++    unsigned long *holes;
++    QTAILQ_ENTRY(WhpxLazySection) next;
++} WhpxLazySection;
++
++static bool whpx_lazy_enabled;
++static QemuMutex whpx_lazy_lock;
++static QTAILQ_HEAD(, WhpxLazySection) whpx_lazy_sections =
++    QTAILQ_HEAD_INITIALIZER(whpx_lazy_sections);
++
++static hwaddr lazy_first_chunk(const WhpxLazySection *s)
++{
++    return QEMU_ALIGN_DOWN(s->start, WHPX_LAZY_CHUNK);
++}
++
++static unsigned long lazy_chunk(const WhpxLazySection *s, hwaddr gpa)
++{
++    return (gpa - lazy_first_chunk(s)) / WHPX_LAZY_CHUNK;
++}
++
++static unsigned long lazy_page(const WhpxLazySection *s, hwaddr gpa)
++{
++    return (gpa - s->start) / qemu_real_host_page_size();
++}
++
++/* The part of a chunk that lies inside the section. */
++static void lazy_chunk_range(const WhpxLazySection *s, unsigned long chunk,
++                             hwaddr *gpa, uint64_t *size)
++{
++    hwaddr first = lazy_first_chunk(s) + (hwaddr)chunk * WHPX_LAZY_CHUNK;
++    hwaddr begin = MAX(first, s->start);
++    hwaddr end = MIN(first + WHPX_LAZY_CHUNK, s->start + s->size);
++
++    *gpa = begin;
++    *size = end - begin;
++}
++
++static WhpxLazySection *lazy_find(hwaddr gpa)
++{
++    WhpxLazySection *s;
++
++    QTAILQ_FOREACH(s, &whpx_lazy_sections, next) {
++        if (gpa >= s->start && gpa - s->start < s->size) {
++            return s;
++        }
++    }
++    return NULL;
++}
++
++/* Commits and maps [gpa, gpa + size), which lies inside the section. */
++static bool lazy_map(WhpxLazySection *s, hwaddr gpa, uint64_t size)
++{
++    WHV_MAP_GPA_RANGE_FLAGS flags = WHvMapGpaRangeFlagRead |
++        WHvMapGpaRangeFlagExecute | (s->writable ? WHvMapGpaRangeFlagWrite : 0);
++    void *host = s->host + (gpa - s->start);
++    HRESULT hr;
++
++    if (!qemu_win32_ram_commit(host, size)) {
++        error_report("WHPX: cannot commit guest memory at 0x%" HWADDR_PRIx
++                     ": the Windows commit limit is reached", gpa);
++        return false;
++    }
++    hr = whp_dispatch.WHvMapGpaRange(whpx_global.partition, host, gpa, size,
++                                     flags);
++    if (FAILED(hr)) {
++        error_report("WHPX: failed to map guest memory at 0x%" HWADDR_PRIx
++                     " (0x%08lx)", gpa, (unsigned long)hr);
++        return false;
++    }
++    return true;
++}
++
++static void lazy_unmap(hwaddr gpa, uint64_t size)
++{
++    HRESULT hr = whp_dispatch.WHvUnmapGpaRange(whpx_global.partition, gpa,
++                                               size);
++
++    if (FAILED(hr)) {
++        error_report("WHPX: failed to unmap GPA range");
++        abort();
++    }
++}
++
++/*
++ * Unmaps the pages of [gpa, gpa + size) that are still mapped; the range lies
++ * in one mapped chunk. Holes record them when the rest of the chunk stays.
++ */
++static void lazy_unmap_pages(WhpxLazySection *s, hwaddr gpa, uint64_t size,
++                             bool holes)
++{
++    uint64_t page = qemu_real_host_page_size();
++    unsigned long first = lazy_page(s, gpa);
++    unsigned long end = first + size / page;
++    unsigned long run = find_next_zero_bit(s->holes, end, first);
++
++    while (run < end) {
++        unsigned long stop = find_next_bit(s->holes, end, run);
++
++        lazy_unmap(s->start + (hwaddr)run * page, (uint64_t)(stop - run) * page);
++        run = find_next_zero_bit(s->holes, end, stop);
++    }
++    if (holes) {
++        bitmap_set(s->holes, first, end - first);
++    } else {
++        bitmap_clear(s->holes, first, end - first);
++    }
++}
++
++static bool lazy_map_chunk(WhpxLazySection *s, unsigned long chunk)
++{
++    uint64_t size;
++    hwaddr gpa;
++
++    lazy_chunk_range(s, chunk, &gpa, &size);
++    if (!lazy_map(s, gpa, size)) {
++        return false;
++    }
++    set_bit(chunk, s->mapped);
++    return true;
++}
++
++static void lazy_unmap_chunk(WhpxLazySection *s, unsigned long chunk)
++{
++    uint64_t size;
++    hwaddr gpa;
++
++    if (!test_and_clear_bit(chunk, s->mapped)) {
++        return;
++    }
++    lazy_chunk_range(s, chunk, &gpa, &size);
++    lazy_unmap_pages(s, gpa, size, false);
++}
++
++static void lazy_section_add(hwaddr start, uint64_t size, void *host,
++                             bool writable)
++{
++    WhpxLazySection *s = g_new0(WhpxLazySection, 1);
++
++    s->start = start;
++    s->size = size;
++    s->host = host;
++    s->writable = writable;
++    s->mapped = bitmap_new(lazy_chunk(s, start + size - 1) + 1);
++    s->holes = bitmap_new(size / qemu_real_host_page_size());
++    qemu_mutex_lock(&whpx_lazy_lock);
++    QTAILQ_INSERT_TAIL(&whpx_lazy_sections, s, next);
++    qemu_mutex_unlock(&whpx_lazy_lock);
++}
++
++/* Returns false when the range was not added as a lazy section. */
++static bool lazy_section_del(hwaddr start, uint64_t size)
++{
++    WhpxLazySection *s;
++
++    qemu_mutex_lock(&whpx_lazy_lock);
++    QTAILQ_FOREACH(s, &whpx_lazy_sections, next) {
++        if (s->start == start && s->size == size) {
++            break;
++        }
++    }
++    if (s) {
++        unsigned long last = lazy_chunk(s, start + size - 1);
++
++        for (unsigned long chunk = 0; chunk <= last; chunk++) {
++            lazy_unmap_chunk(s, chunk);
++        }
++        QTAILQ_REMOVE(&whpx_lazy_sections, s, next);
++        g_free(s->mapped);
++        g_free(s->holes);
++        g_free(s);
++    }
++    qemu_mutex_unlock(&whpx_lazy_lock);
++    return s != NULL;
++}
++
++bool whpx_lazy_ram_fault(uint64_t gpa)
++{
++    /* Each vCPU runs on its own thread. */
++    static __thread uint64_t last_page = UINT64_MAX;
++    static __thread unsigned repeats;
++    uint64_t page = qemu_real_host_page_size();
++    WhpxLazySection *s;
++    bool handled = false;
++
++    if (!whpx_lazy_enabled) {
++        return false;
++    }
++    qemu_mutex_lock(&whpx_lazy_lock);
++    s = lazy_find(gpa);
++    if (s) {
++        unsigned long chunk = lazy_chunk(s, gpa);
++        unsigned long index = lazy_page(s, gpa);
++        hwaddr page_gpa = QEMU_ALIGN_DOWN(gpa, page);
++
++        if (!test_bit(chunk, s->mapped)) {
++            handled = lazy_map_chunk(s, chunk);
++            repeats = 0;
++        } else if (test_bit(index, s->holes)) {
++            /* A page the balloon returned: map it alone. */
++            handled = lazy_map(s, page_gpa, page);
++            if (handled) {
++                clear_bit(index, s->holes);
++            }
++            repeats = 0;
++        } else {
++            repeats = page_gpa == last_page ? repeats + 1 : 1;
++            if (repeats == 1) {
++                /* Another vCPU mapped the page after this access exited. */
++                handled = true;
++            } else if (repeats == 2) {
++                /* WHPX still reports it unmapped: map it again. */
++                lazy_unmap(page_gpa, page);
++                handled = lazy_map(s, page_gpa, page);
++            } else {
++                /* The instruction emulator reaches RAM through QEMU. */
++                warn_report_once("WHPX: guest memory at 0x%" PRIx64
++                                 " stays unmapped; emulating accesses", gpa);
++            }
++        }
++        last_page = page_gpa;
++    }
++    qemu_mutex_unlock(&whpx_lazy_lock);
++    return handled;
++}
++
++/*
++ * Only pages the guest gave back are unmapped, as with the plain balloon
++ * discard: unmapping memory a running vCPU still uses, such as its stack
++ * during interrupt delivery, brings the guest down. A range covering a whole
++ * chunk unmaps it; a partial range becomes holes and the rest of the chunk
++ * stays mapped. A chunk left with nothing mapped is unmapped as well.
++ */
++static void lazy_discard_range(WhpxLazySection *s, hwaddr gpa, uint64_t size)
++{
++    uint64_t page = qemu_real_host_page_size();
++    hwaddr end = gpa + size;
++
++    while (gpa < end) {
++        unsigned long chunk = lazy_chunk(s, gpa);
++        uint64_t chunk_size, part;
++        hwaddr chunk_gpa;
++
++        lazy_chunk_range(s, chunk, &chunk_gpa, &chunk_size);
++        part = MIN(end, chunk_gpa + chunk_size) - gpa;
++        if (test_bit(chunk, s->mapped)) {
++            unsigned long first = lazy_page(s, chunk_gpa);
++            unsigned long last = first + chunk_size / page;
++
++            if (part == chunk_size) {
++                lazy_unmap_chunk(s, chunk);
++            } else {
++                lazy_unmap_pages(s, gpa, part, true);
++                if (find_next_zero_bit(s->holes, last, first) >= last) {
++                    clear_bit(chunk, s->mapped);
++                    bitmap_clear(s->holes, first, last - first);
++                }
++            }
++        }
++        gpa += part;
++    }
++}
++
++bool whpx_lazy_ram_discard(void *host, size_t size)
++{
++    uint8_t *begin = host, *end = begin + size;
++    WhpxLazySection *s;
++
++    if (!whpx_lazy_enabled || !qemu_win32_ram_is_lazy(host, size)) {
++        return false;
++    }
++    qemu_mutex_lock(&whpx_lazy_lock);
++    /* Unmap every guest address that reaches these pages, aliases included. */
++    QTAILQ_FOREACH(s, &whpx_lazy_sections, next) {
++        uint8_t *from = MAX(begin, s->host);
++        uint8_t *to = MIN(end, s->host + s->size);
++
++        if (from < to) {
++            lazy_discard_range(s, s->start + (from - s->host), to - from);
++        }
++    }
++    if (!qemu_win32_ram_decommit(host, size)) {
++        error_report_once("Could not decommit guest memory (error %lu)",
++                          (unsigned long)GetLastError());
++    }
++    qemu_mutex_unlock(&whpx_lazy_lock);
++    return true;
++}
++
+ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+ {
+     struct whpx_state *whpx = &whpx_global;
+@@ -330,6 +641,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+     }
+ 
+     if (!add) {
++        if (whpx_lazy_enabled && lazy_section_del(gva, size)) {
++            return;
++        }
+         hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition,
+                 gva, size);
+         if (FAILED(hr)) {
+@@ -343,6 +657,12 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
+      | (writable ? WHvMapGpaRangeFlagWrite : 0);
+     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
+ 
++    /* Reserved RAM must not be mapped before it is committed. */
++    if (whpx_lazy_enabled && qemu_win32_ram_is_lazy(mem, size)) {
++        lazy_section_add(gva, size, mem, writable);
++        return;
++    }
++
+     hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
+          mem, gva, size, flags);
+     if (FAILED(hr)) {
+@@ -395,6 +715,12 @@ static MemoryListener whpx_memory_listener = {
+ 
+ void whpx_memory_init(void)
+ {
++    /* The accelerator starts before machine RAM is allocated. */
++    if (whpx_global.commit_on_demand) {
++        qemu_mutex_init(&whpx_lazy_lock);
++        whpx_lazy_enabled = true;
++        qemu_win32_lazy_ram_min_size = WHPX_LAZY_MIN_RAM;
++    }
+     memory_listener_register(&whpx_memory_listener, &address_space_memory);
+ }
+ 
+@@ -545,6 +871,16 @@ static const TypeInfo whpx_cpu_accel_type = {
+     .abstract = true,
+ };
+ 
++static bool whpx_get_commit_on_demand(Object *obj, Error **errp)
++{
++    return whpx_global.commit_on_demand;
++}
++
++static void whpx_set_commit_on_demand(Object *obj, bool value, Error **errp)
++{
++    whpx_global.commit_on_demand = value;
++}
++
+ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+@@ -563,6 +899,10 @@ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
+         NULL, NULL);
+     object_class_property_set_description(oc, "hyperv",
+         "Configure Hyper-V enlightenments");
++    object_class_property_add_bool(oc, "commit-on-demand",
++        whpx_get_commit_on_demand, whpx_set_commit_on_demand);
++    object_class_property_set_description(oc, "commit-on-demand",
++        "Commit guest RAM when the guest first uses it (default: on)");
+ 
+     whpx_arch_accel_class_init(oc);
+ }
+@@ -582,6 +922,7 @@ static void whpx_accel_instance_init(Object *obj)
+     whpx->ignore_unknown_msr = true;
+     whpx->intercept_msr_gp = false;
+     whpx->separate_security_domain = true;
++    whpx->commit_on_demand = true;
+ }
+ 
+ static const TypeInfo whpx_accel_type = {
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -99,6 +99,10 @@ static void balloon_windows_discard(RAMBlock *rb, ram_addr_t offset,
+ {
+     void *addr = qemu_ram_get_host_addr(rb) + offset;
+ 
++    /* RAM committed on demand is unmapped and decommitted until next used. */
++    if (whpx_enabled() && whpx_lazy_ram_discard(addr, size)) {
++        return;
++    }
+     /* WHPX must release its backing before Windows can reclaim these pages. */
+     if (whpx_enabled() && whpx_balloon_mapping(false, addr, guest, size) < 0) {
+         return;
+--- a/include/system/os-win32.h
++++ b/include/system/os-win32.h
+@@ -114,6 +114,15 @@ void os_setup_early_signal_handling(void);
+ 
+ int getpagesize(void);
+ 
++/*
++ * Guest RAM committed on first use. An accelerator sets the minimum block
++ * size before machine RAM is allocated; 0 keeps every block committed.
++ */
++extern size_t qemu_win32_lazy_ram_min_size;
++bool qemu_win32_ram_is_lazy(const void *ptr, size_t size);
++bool qemu_win32_ram_commit(void *ptr, size_t size);
++bool qemu_win32_ram_decommit(void *ptr, size_t size);
++
+ #if !defined(EPROTONOSUPPORT)
+ # define EPROTONOSUPPORT EINVAL
+ #endif
+--- a/include/system/whpx-common.h
++++ b/include/system/whpx-common.h
+@@ -16,6 +16,8 @@ struct AccelCPUState {
+ int whpx_first_vcpu_starting(CPUState *cpu);
+ int whpx_last_vcpu_stopping(CPUState *cpu);
+ void whpx_memory_init(void);
++/* True when the vCPU should retry an access to unmapped guest RAM. */
++bool whpx_lazy_ram_fault(uint64_t gpa);
+ struct whpx_breakpoint *whpx_lookup_breakpoint_by_addr(uint64_t address);
+ void whpx_flush_cpu_state(CPUState *cpu);
+ void whpx_get_reg(CPUState *cpu, WHV_REGISTER_NAME reg, WHV_REGISTER_VALUE* val);
+--- a/include/system/whpx-internal.h
++++ b/include/system/whpx-internal.h
+@@ -51,6 +51,8 @@ struct whpx_state {
+ 
+     bool ignore_unknown_msr;
+     bool intercept_msr_gp;
++
++    bool commit_on_demand;
+ };
+ 
+ extern struct whpx_state whpx_global;
+--- a/include/system/whpx.h
++++ b/include/system/whpx.h
+@@ -25,6 +25,8 @@
+ 
+ #ifdef CONFIG_WHPX_IS_POSSIBLE
+ int whpx_balloon_mapping(bool add, void *host, uint64_t guest, size_t size);
++/* Unmaps and decommits RAM committed on demand; false for other RAM. */
++bool whpx_lazy_ram_discard(void *host, size_t size);
+ extern bool whpx_allowed;
+ extern bool whpx_irqchip_in_kernel;
+ #define whpx_enabled() (whpx_allowed)
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -3712,6 +3712,7 @@ void *address_space_map(AddressSpace *as,
+     hwaddr l, xlat;
+     MemoryRegion *mr;
+     FlatView *fv;
++    void *ptr;
+ 
+     trace_address_space_map(as, addr, len, is_write, *(uint32_t *) &attrs);
+ 
+@@ -3763,7 +3764,15 @@ void *address_space_map(AddressSpace *as,
+     *plen = flatview_extend_translation(fv, addr, len, mr, xlat,
+                                         l, is_write, attrs);
+     fuzz_dma_read_cb(addr, *plen, mr);
+-    return qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
++    ptr = qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
++#ifdef _WIN32
++    /* Windows I/O on mapped guest memory fails on pages not yet committed. */
++    if (!qemu_win32_ram_commit(ptr, *plen)) {
++        error_report_once("Could not commit %" HWADDR_PRIu
++                          " bytes of guest memory for I/O", *plen);
++    }
++#endif
++    return ptr;
+ }
+ 
+ /* Unmaps a memory region previously mapped by address_space_map().
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -2296,6 +2296,12 @@ int whpx_vcpu_run(CPUState *cpu)
+ 
+         switch (vcpu->exit_ctx.ExitReason) {
+         case WHvRunVpExitReasonMemoryAccess:
++            /* Guest RAM committed on demand: map it and run the access again. */
++            if (vcpu->exit_ctx.MemoryAccess.AccessInfo.GpaUnmapped &&
++                whpx_lazy_ram_fault(vcpu->exit_ctx.MemoryAccess.Gpa)) {
++                ret = 0;
++                break;
++            }
+             ret = whpx_handle_mmio(cpu, &vcpu->exit_ctx);
+             break;
+ 
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -34,6 +34,8 @@
+ #include "qemu/sockets.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "qemu/bitmap.h"
+ #include <malloc.h>
+ 
+ static int get_allocation_granularity(void)
+@@ -44,10 +46,207 @@ static int get_allocation_granularity(void)
+     return system_info.dwAllocationGranularity;
+ }
+ 
++/*
++ * Large guest RAM blocks can be reserved instead of committed. Pages are
++ * committed in LAZY_RAM_CHUNK pieces: by the accelerator before it maps them
++ * into the guest, by qemu_win32_ram_commit() before Windows I/O uses them, and
++ * by a vectored exception handler when QEMU itself touches them first. The
++ * Windows commit charge then follows what the guest uses, up to the block
++ * size, and decommitted pages are committed again, zeroed, on the next use.
++ */
++#define LAZY_RAM_SLOTS 16
++#define LAZY_RAM_CHUNK (2 * MiB)
++
++size_t qemu_win32_lazy_ram_min_size;
++
++typedef struct LazyRamBlock {
++    uintptr_t base;
++    /* Chunks known to be committed; a clear bit only means "check". */
++    unsigned long *committed;
++    size_t size; /* written last; 0 marks a free slot */
++} LazyRamBlock;
++
++static LazyRamBlock lazy_ram[LAZY_RAM_SLOTS];
++static GMutex lazy_ram_lock;
++static PVOID lazy_ram_handler;
++static __thread uintptr_t lazy_ram_last_fault;
++
++static LazyRamBlock *lazy_ram_lookup(uintptr_t addr)
++{
++    for (int i = 0; i < LAZY_RAM_SLOTS; i++) {
++        size_t size = qatomic_load_acquire(&lazy_ram[i].size);
++        uintptr_t base = qatomic_read(&lazy_ram[i].base);
++
++        if (size && addr >= base && addr - base < size) {
++            return &lazy_ram[i];
++        }
++    }
++    return NULL;
++}
++
++static bool lazy_ram_commit_chunk(LazyRamBlock *block, uint64_t chunk)
++{
++    uintptr_t start = block->base + chunk * LAZY_RAM_CHUNK;
++
++    if (!VirtualAlloc((void *)start,
++                      MIN(LAZY_RAM_CHUNK, block->base + block->size - start),
++                      MEM_COMMIT, PAGE_READWRITE)) {
++        return false;
++    }
++    set_bit_atomic(chunk, block->committed);
++    return true;
++}
++
++static LONG CALLBACK lazy_ram_fault(PEXCEPTION_POINTERS info)
++{
++    static const char out_of_commit[] =
++        "qemu: cannot commit guest memory: the Windows commit limit is reached\n";
++    PEXCEPTION_RECORD record = info->ExceptionRecord;
++    MEMORY_BASIC_INFORMATION page;
++    LazyRamBlock *block;
++    uintptr_t addr;
++    DWORD written;
++
++    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
++        record->NumberParameters < 2) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    addr = record->ExceptionInformation[1];
++    block = lazy_ram_lookup(addr);
++    if (!block || !VirtualQuery((void *)addr, &page, sizeof(page))) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    if (page.State == MEM_COMMIT) {
++        /*
++         * Another thread committed the page after this access faulted. A
++         * second fault on a committed page is a genuine access violation.
++         */
++        if (lazy_ram_last_fault == addr) {
++            lazy_ram_last_fault = 0;
++            return EXCEPTION_CONTINUE_SEARCH;
++        }
++        lazy_ram_last_fault = addr;
++        return EXCEPTION_CONTINUE_EXECUTION;
++    }
++    if (!lazy_ram_commit_chunk(block, (addr - block->base) / LAZY_RAM_CHUNK)) {
++        WriteFile(GetStdHandle(STD_ERROR_HANDLE), out_of_commit,
++                  sizeof(out_of_commit) - 1, &written, NULL);
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    lazy_ram_last_fault = addr;
++    return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++static void *lazy_ram_reserve(size_t size)
++{
++    void *ptr = NULL;
++
++    g_mutex_lock(&lazy_ram_lock);
++    for (int i = 0; i < LAZY_RAM_SLOTS; i++) {
++        if (qatomic_read(&lazy_ram[i].size)) {
++            continue;
++        }
++        if (!lazy_ram_handler) {
++            lazy_ram_handler = AddVectoredExceptionHandler(1, lazy_ram_fault);
++        }
++        if (lazy_ram_handler) {
++            ptr = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
++        }
++        if (ptr) {
++            lazy_ram[i].committed =
++                bitmap_new(DIV_ROUND_UP(size, LAZY_RAM_CHUNK));
++            qatomic_set(&lazy_ram[i].base, (uintptr_t)ptr);
++            qatomic_store_release(&lazy_ram[i].size, size);
++        }
++        break;
++    }
++    g_mutex_unlock(&lazy_ram_lock);
++    return ptr;
++}
++
++static void lazy_ram_forget(void *ptr)
++{
++    g_mutex_lock(&lazy_ram_lock);
++    for (int i = 0; i < LAZY_RAM_SLOTS; i++) {
++        if (qatomic_read(&lazy_ram[i].size) &&
++            qatomic_read(&lazy_ram[i].base) == (uintptr_t)ptr) {
++            qatomic_store_release(&lazy_ram[i].size, 0);
++            qatomic_set(&lazy_ram[i].base, 0);
++            g_free(lazy_ram[i].committed);
++            lazy_ram[i].committed = NULL;
++        }
++    }
++    g_mutex_unlock(&lazy_ram_lock);
++}
++
++bool qemu_win32_ram_is_lazy(const void *ptr, size_t size)
++{
++    LazyRamBlock *block = lazy_ram_lookup((uintptr_t)ptr);
++
++    return size && block && size <= block->size &&
++           (uintptr_t)ptr - block->base <= block->size - size;
++}
++
++/*
++ * Commits the pages of [ptr, ptr + size); kernel-mode I/O does not fault
++ * pages in, unlike QEMU's own accesses. Whole chunks are remembered, so
++ * repeated commits of committed memory skip the system call. A partial chunk
++ * commits only the pages asked for: the rest may be ballooned out.
++ */
++bool qemu_win32_ram_commit(void *ptr, size_t size)
++{
++    LazyRamBlock *block = lazy_ram_lookup((uintptr_t)ptr);
++    uintptr_t page = qemu_real_host_page_size();
++    uintptr_t start, end;
++
++    if (!size || !block) {
++        return true;
++    }
++    start = QEMU_ALIGN_DOWN((uintptr_t)ptr, page);
++    end = MIN(QEMU_ALIGN_UP((uintptr_t)ptr + size, page),
++              block->base + block->size);
++    while (start < end) {
++        uint64_t chunk = (start - block->base) / LAZY_RAM_CHUNK;
++        uintptr_t chunk_start = block->base + chunk * LAZY_RAM_CHUNK;
++        uintptr_t chunk_end = MIN(chunk_start + LAZY_RAM_CHUNK,
++                                  block->base + block->size);
++        uintptr_t stop = MIN(end, chunk_end);
++
++        if (!test_bit(chunk, block->committed)) {
++            if (start == chunk_start && stop == chunk_end) {
++                if (!lazy_ram_commit_chunk(block, chunk)) {
++                    return false;
++                }
++            } else if (!VirtualAlloc((void *)start, stop - start, MEM_COMMIT,
++                                     PAGE_READWRITE)) {
++                return false;
++            }
++        }
++        start = stop;
++    }
++    return true;
++}
++
++bool qemu_win32_ram_decommit(void *ptr, size_t size)
++{
++    LazyRamBlock *block = lazy_ram_lookup((uintptr_t)ptr);
++    uint64_t first, last;
++
++    if (!qemu_win32_ram_is_lazy(ptr, size)) {
++        return false;
++    }
++    first = ((uintptr_t)ptr - block->base) / LAZY_RAM_CHUNK;
++    last = ((uintptr_t)ptr + size - 1 - block->base) / LAZY_RAM_CHUNK;
++    for (uint64_t chunk = first; chunk <= last; chunk++) {
++        clear_bit_atomic(chunk, block->committed);
++    }
++    return VirtualFree(ptr, size, MEM_DECOMMIT);
++}
++
+ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+                           bool noreserve)
+ {
+-    void *ptr;
++    void *ptr = NULL;
+ 
+     if (noreserve) {
+         /*
+@@ -58,7 +257,12 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+         return NULL;
+     }
+ 
+-    ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
++    if (qemu_win32_lazy_ram_min_size && size >= qemu_win32_lazy_ram_min_size) {
++        ptr = lazy_ram_reserve(size);
++    }
++    if (!ptr) {
++        ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE);
++    }
+     trace_qemu_anon_ram_alloc(size, ptr);
+ 
+     if (ptr && align) {
+@@ -71,6 +275,7 @@ void qemu_anon_ram_free(void *ptr, size_t size)
+ {
+     trace_qemu_anon_ram_free(ptr, size);
+     if (ptr) {
++        lazy_ram_forget(ptr);
+         VirtualFree(ptr, 0, MEM_RELEASE);
+     }
+ }

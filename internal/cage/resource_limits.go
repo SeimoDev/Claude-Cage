@@ -49,8 +49,9 @@ const (
 
 // HostMemory is one instantaneous sample of what a new QEMU process on
 // Windows can take: available physical memory, and the system commit
-// headroom QEMU's up-front guest RAM commit is charged against. Either may
-// be plenty while the other is not, and both change from moment to moment.
+// headroom the guest RAM is charged against as the guest uses it, up to the
+// configured memory. Either may be plenty while the other is not, and both
+// change from moment to moment.
 // The zero value means nothing was sampled: sizing falls back to the host
 // share, as it did before either sample existed.
 type HostMemory struct {

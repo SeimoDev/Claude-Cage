@@ -27,16 +27,27 @@ type performanceInformation struct {
 	ThreadCount       uint32
 }
 
-// windowsCommitAvailable reads the system commit counters; it changes
-// nothing.
-func windowsCommitAvailable() (uint64, bool) {
-	if getPerformanceInfo.Find() != nil {
-		return 0, false
-	}
+// readPerformanceInfo reads the system commit and memory counters; it
+// changes nothing.
+func readPerformanceInfo() (performanceInformation, bool) {
 	var info performanceInformation
+	if getPerformanceInfo.Find() != nil {
+		return info, false
+	}
 	info.cb = uint32(unsafe.Sizeof(info))
-	if r, _, _ := getPerformanceInfo.Call(uintptr(unsafe.Pointer(&info)), uintptr(info.cb)); r == 0 {
+	r, _, _ := getPerformanceInfo.Call(uintptr(unsafe.Pointer(&info)), uintptr(info.cb))
+	return info, r != 0
+}
+
+func windowsCommitAvailable() (uint64, bool) {
+	info, ok := readPerformanceInfo()
+	if !ok {
 		return 0, false
 	}
 	return commitHeadroom(uint64(info.CommitLimit), uint64(info.CommitTotal), uint64(info.PageSize))
+}
+
+func windowsCommitLow() bool {
+	info, ok := readPerformanceInfo()
+	return ok && commitLow(uint64(info.CommitLimit), uint64(info.CommitTotal), uint64(info.PageSize))
 }
