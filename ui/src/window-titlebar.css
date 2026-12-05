@@ -1,0 +1,79 @@
+/* Inline title bar for the Windows desktop app. The host removes the system
+   caption only after the page has asked for this strip. */
+:root.cage-inline-titlebar {
+  --window-titlebar-height: 32px;
+}
+:root.cage-inline-titlebar body {
+  padding-top: var(--window-titlebar-height);
+}
+.window-titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--window-titlebar-height);
+  /* Like a native caption it stays usable above dialogs and their scrims. */
+  z-index: 2147483000;
+  display: flex;
+  align-items: stretch;
+  background: var(--sidebar, var(--chrome));
+  color: var(--sidebar-ink, var(--ink));
+  user-select: none;
+  -webkit-user-select: none;
+  app-region: drag;
+  -webkit-app-region: drag;
+}
+.window-titlebar[data-active="false"] {
+  color: color-mix(in srgb, var(--sidebar-ink, var(--ink)) 55%, transparent);
+}
+.window-titlebar-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding-inline: 12px;
+  font-size: 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* Caption buttons stay on the right, where Windows puts them. */
+.window-controls {
+  display: flex;
+  flex: none;
+  direction: ltr;
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+.window-control {
+  width: 46px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  font-size: 10px;
+  line-height: 1;
+  text-decoration: none;
+  cursor: default;
+  transition: background-color var(--duration-fast) ease-out;
+}
+.window-control:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.window-control:active {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.window-control-close:hover,
+.window-control-close:active {
+  background: #c42b1c;
+  color: #ffffff;
+}
+.window-control-close:active {
+  background: #c74e43;
+}
+:root[data-reduced-motion="true"] .window-control {
+  transition: none;
+}

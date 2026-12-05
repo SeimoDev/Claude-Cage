@@ -34,7 +34,18 @@
     "shareLocalProject",
     "showNotification",
     "uploadHostFiles",
+    "windowChrome",
+    "windowControl",
     "workbenchReady"
   ],
-  "unsupported": {}
+  "unsupported": {
+    "windowChrome": {
+      "macos": "macOS 保留系统标题栏和窗口按钮，工作台只在 Windows 请求内嵌标题栏",
+      "linux": "Linux 的标题栏由窗口管理器绘制，工作台只在 Windows 请求内嵌标题栏"
+    },
+    "windowControl": {
+      "macos": "macOS 保留系统标题栏和窗口按钮，工作台只在 Windows 请求内嵌标题栏",
+      "linux": "Linux 的标题栏由窗口管理器绘制，工作台只在 Windows 请求内嵌标题栏"
+    }
+  }
 }

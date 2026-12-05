@@ -1,5 +1,5 @@
 .account-gate {
-  height: 100dvh;
+  height: calc(100dvh - var(--window-titlebar-height, 0px));
   display: flex;
   flex-direction: column;
   align-items: center;

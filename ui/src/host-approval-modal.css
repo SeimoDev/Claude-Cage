@@ -1,6 +1,6 @@
 .host-approval-scrim {
   position: fixed;
-  inset: 0;
+  inset: var(--window-titlebar-height, 0px) 0 0;
   z-index: 60;
   background: rgb(0 0 0 / 0.42);
   backdrop-filter: blur(8px);
@@ -17,7 +17,7 @@
 .host-approval-modal {
   position: relative;
   width: min(540px, 100%);
-  max-height: calc(100dvh - 40px);
+  max-height: calc(100dvh - 40px - var(--window-titlebar-height, 0px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--line);

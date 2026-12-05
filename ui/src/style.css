@@ -431,7 +431,7 @@ button.large {
   text-underline-offset: 3px;
 }
 .app {
-  height: 100dvh;
+  height: calc(100dvh - var(--window-titlebar-height, 0px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -749,7 +749,7 @@ button.large {
   .app-update-ring-value { transition: none; }
 }
 .browser-download-panel {
-  position: fixed; z-index: 36; top: 56px; right: 12px;
+  position: fixed; z-index: 36; top: calc(56px + var(--window-titlebar-height, 0px)); right: 12px;
   display: flex; flex-direction: column; width: min(380px, calc(100vw - 24px));
   border: 1px solid var(--line); border-radius: var(--radius-lg);
   background: var(--paper); color: var(--ink); box-shadow: var(--shadow-lg);
@@ -997,7 +997,7 @@ button.large {
   z-index: 6;
 }
 .boot-screen {
-  height: 100vh;
+  height: calc(100vh - var(--window-titlebar-height, 0px));
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1036,7 +1036,7 @@ button.large {
 }
 .modal-scrim {
   position: fixed;
-  inset: 0;
+  inset: var(--window-titlebar-height, 0px) 0 0;
   z-index: 30;
   background: rgb(0 0 0 / 0.34);
   backdrop-filter: blur(6px);
@@ -1051,7 +1051,7 @@ button.large {
 }
 .modal {
   width: min(500px, 100%);
-  max-height: calc(100dvh - 40px);
+  max-height: calc(100dvh - 40px - var(--window-titlebar-height, 0px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--line);
@@ -1141,7 +1141,7 @@ button.large {
 .anchored-modal-scrim .modal {
   position: fixed;
   width: min(304px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
+  max-height: calc(100dvh - 16px - var(--window-titlebar-height, 0px));
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-md);
   animation: popover-in 140ms var(--ease-out);
@@ -3019,7 +3019,7 @@ svg {
 }
 .settings-page {
   position: fixed;
-  inset: 0;
+  inset: var(--window-titlebar-height, 0px) 0 0;
   z-index: 20;
   display: flex;
   background: var(--paper);

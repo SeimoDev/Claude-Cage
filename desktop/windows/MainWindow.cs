@@ -49,11 +49,18 @@ internal sealed class MainWindow : Form
     {
         nativeInput = new NativeInput(value => Script("window.dispatchEvent(new CustomEvent('cage-native-input',{detail:" + JsonSerializer.Serialize(value) + "}));"));
         Activated += (_, _) => {
+            windowActive = true;
             PublishFocus(true);
+            PublishWindowState();
             // The page can release the native field while the window is inactive.
             if (ActiveControl == nativeInput && !nativeInput.Visible) web.Focus();
         };
-        Deactivate += (_, _) => { PublishFocus(false); Script("window.dispatchEvent(new Event('cage-window-deactivated'));"); };
+        Deactivate += (_, _) => {
+            windowActive = false;
+            PublishFocus(false);
+            PublishWindowState();
+            Script("window.dispatchEvent(new Event('cage-window-deactivated'));");
+        };
         AutoScaleMode = AutoScaleMode.Dpi; AutoScaleDimensions = new SizeF(96, 96);
         Text = "Cage";
         chrome = LoadSavedAppearance() ?? WindowChrome.SystemDefault();
@@ -109,7 +116,8 @@ internal sealed class MainWindow : Form
             if (Program.SmokeOutput != null) _ = SmokeDeadline();
             await Initialize();
         };
-        Resize += (_, _) => PublishVisibility(); VisibleChanged += (_, _) => PublishVisibility();
+        Resize += (_, _) => { PublishVisibility(); UpdateInlineChromeLayout(); PublishWindowState(); };
+        VisibleChanged += (_, _) => PublishVisibility();
         FormClosing += (_, e) => {
             SaveWindowPlacement();
             if (!allowQuit && web.Visible && !webFailed && e.CloseReason is not (CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing)) { e.Cancel = true; Hide(); }
@@ -173,6 +181,82 @@ internal sealed class MainWindow : Form
     {
         base.OnDpiChanged(e);
         MinimumSize = WindowLayout.Minimum(Screen.FromHandle(Handle).WorkingArea, e.DeviceDpiNew);
+        UpdateInlineChromeLayout();
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        PublishWindowState();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (inlineChrome && m.Msg == InlineChrome.WmNcCalcSize && m.WParam != IntPtr.Zero)
+        {
+            // Keep the frame DefWindowProc computes for the other edges and
+            // give the caption's height to the client area.
+            int windowTop = InlineChrome.ProposedTop(m.LParam);
+            base.WndProc(ref m);
+            InlineChrome.SetClientTop(m.LParam, InlineChrome.ClientTop(windowTop, InlineChrome.Maximized(Handle), InlineChrome.Dpi(Handle)));
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref m);
+        if (inlineChrome && m.Msg == InlineChrome.WmNcHitTest && m.Result == (IntPtr)InlineChrome.HtClient)
+        {
+            var point = PointToClient(InlineChrome.ScreenPoint(m.LParam));
+            m.Result = (IntPtr)InlineChrome.TopEdgeHit(point.X, point.Y, ClientSize.Width, InlineChrome.Dpi(Handle), InlineChrome.Maximized(Handle));
+        }
+    }
+
+    // The workbench asks for an inline title bar on each page load. It is only
+    // used while the page is showing: the startup and error panels keep the
+    // system caption, so the window can always be moved and closed.
+    private void ApplyInlineChrome()
+    {
+        var enabled = inlineChromeRequested && nonClientRegions && InlineChrome.Supported && web.Visible && !webFailed;
+        if (enabled != inlineChrome)
+        {
+            inlineChrome = enabled;
+            if (IsHandleCreated) InlineChrome.RefreshFrame(Handle);
+        }
+        UpdateInlineChromeLayout();
+        PublishWindowState();
+    }
+
+    private void UpdateInlineChromeLayout()
+    {
+        int band = inlineChrome && IsHandleCreated && WindowState == FormWindowState.Normal
+            ? InlineChrome.ResizeBand(InlineChrome.Dpi(Handle)) : 0;
+        if (Padding.Top != band) Padding = new Padding(0, band, 0, 0);
+    }
+
+    // A page that never asks for the inline title bar, such as an older
+    // workbench, gets the system caption back.
+    private async Task ExpireInlineChrome(int navigation)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(5), lifetime.Token); }
+        catch (OperationCanceledException) { return; }
+        if (navigation != chromeNavigation || chromeRequestNavigation == navigation || !inlineChromeRequested) return;
+        inlineChromeRequested = false;
+        ApplyInlineChrome();
+    }
+
+    private object WindowChromeState() => new
+    {
+        inline = inlineChrome,
+        maximized = WindowState == FormWindowState.Maximized,
+        active = windowActive,
+        title = Text,
+    };
+
+    private void PublishWindowState()
+    {
+        var state = JsonSerializer.Serialize(WindowChromeState());
+        if (state == lastPublishedWindowState) return;
+        lastPublishedWindowState = state;
+        Script("window.cageWindowState = " + state + "; window.dispatchEvent(new Event('cage-window-state'));");
     }
 
     private void SaveWindowPlacement()
@@ -202,6 +286,9 @@ internal sealed class MainWindow : Form
 
     private WindowChrome? chrome;
     private bool hasWorkbenchAppearance;
+    private bool inlineChromeRequested, inlineChrome, nonClientRegions, windowActive;
+    private int chromeNavigation, chromeRequestNavigation;
+    private string? lastPublishedWindowState;
 
     private void ApplyWindowChrome()
     {
@@ -227,6 +314,8 @@ internal sealed class MainWindow : Form
             message.ForeColor = chrome.Foreground;
         }
         ApplyWindowChrome();
+        // Turning high contrast on restores the system caption.
+        ApplyInlineChrome();
     }
 
     private bool ConfirmStop() => MessageBox.Show(this,
@@ -313,6 +402,7 @@ internal sealed class MainWindow : Form
     {
         _ = Backend.Report(text);
         message.Text = text; status.Show(); status.BringToFront(); retry.Show(); web.Hide();
+        ApplyInlineChrome();
     }
 
     private async Task Initialize(bool recreate = false, params string[] bootstrapOptions)
@@ -331,6 +421,8 @@ internal sealed class MainWindow : Form
                 Controls.Remove(web); web.Dispose();
                 web = new WebView2 { Dock = DockStyle.Fill, Visible = false, DefaultBackgroundColor = (chrome ?? WindowChrome.SystemDefault()).Background };
                 Controls.Add(web); status.BringToFront();
+                inlineChromeRequested = false;
+                ApplyInlineChrome();
             }
             var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Backend.Root, "webview2"));
             await web.EnsureCoreWebView2Async(environment);
@@ -342,7 +434,19 @@ internal sealed class MainWindow : Form
             core.Settings.IsPinchZoomEnabled = false; core.Settings.IsSwipeNavigationEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
             core.Settings.IsPasswordAutosaveEnabled = false; core.Settings.IsGeneralAutofillEnabled = false;
-            core.NavigationStarting += (_, e) => { if (!UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) e.Cancel = true; };
+            // app-region: drag lets the inline title bar move the window, show
+            // the system menu on right click and maximize on double click.
+            try { core.Settings.IsNonClientRegionSupportEnabled = true; nonClientRegions = true; }
+            catch (Exception error) when (error is NotImplementedException or InvalidCastException or System.Runtime.InteropServices.COMException)
+            {
+                nonClientRegions = false;
+                _ = Backend.Report("WebView2 runtime lacks non-client regions; keeping the system caption");
+            }
+            core.NavigationStarting += (_, e) => {
+                if (!UpdatePolicy.IsWorkbench(e.Uri, expectedPort)) { e.Cancel = true; return; }
+                chromeNavigation++;
+                lastPublishedWindowState = null;
+            };
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.DownloadStarting += (_, e) => e.Cancel = true;
             core.PermissionRequested += (_, e) => {
@@ -372,6 +476,8 @@ internal sealed class MainWindow : Form
                     }); return;
                 }
                 status.Hide(); web.Show(); web.Focus(); PublishVisibility(force: true);
+                ApplyInlineChrome();
+                _ = ExpireInlineChrome(chromeNavigation);
             };
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript);
             if (Program.SmokeOutput != null) await core.AddScriptToExecuteOnDocumentCreatedAsync(SmokeDiagnosticsScript);
@@ -495,7 +601,7 @@ internal sealed class MainWindow : Form
                 phase = smokePhase, nativeStatus, prepareExit, prepareStatus, prepareMessage, errors, page,
                 pageURL, webviewVersion,
                 windowBounds = Bounds, workingArea = Screen.FromHandle(Handle).WorkingArea, deviceDpi = DeviceDpi,
-                nativeMenuBar = MainMenuStrip != null,
+                nativeMenuBar = MainMenuStrip != null, inlineTitleBar = inlineChrome,
             }));
         }
         catch (Exception error) { Error(error.Message); }
@@ -824,6 +930,25 @@ internal sealed class MainWindow : Form
                     result = new { delivered = true, permission = "authorized" };
                     break;
                 }
+                case "windowChrome":
+                    inlineChromeRequested = request.TryGetProperty("inline", out var inlineRequest) && inlineRequest.ValueKind == JsonValueKind.True;
+                    chromeRequestNavigation = chromeNavigation;
+                    ApplyInlineChrome();
+                    result = WindowChromeState();
+                    break;
+                case "windowControl":
+                    switch (request.Text("operation"))
+                    {
+                        case "minimize": WindowState = FormWindowState.Minimized; break;
+                        case "toggleMaximize":
+                            WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                            break;
+                        // Same as the caption's close button: the window hides to the tray.
+                        case "close": BeginInvoke(Close); break;
+                        default: throw new InvalidDataException("未知窗口操作");
+                    }
+                    result = true;
+                    break;
                 case "focusWindow":
                     RestoreWindow();
                     if (!TopMost) { TopMost = true; TopMost = false; }

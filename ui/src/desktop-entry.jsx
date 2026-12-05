@@ -6,6 +6,7 @@ import { ClientRoot } from "./remote-hosts";
 import { native } from "./api";
 import "./style.css";
 import { IconHints } from "./icon-hints.jsx";
+import { WindowTitleBar } from "./window-titlebar.jsx";
 import { useTranslation } from "./interface-language.mjs";
 
 const Workbench = lazy(() => import("./main.jsx"));
@@ -22,6 +23,9 @@ window.cageNativeAction = (command) => {
   if (command === "quit") return native("quitNow");
 };
 createRoot(document.getElementById("root")).render(
+  <>
+  {/* Outside the diagnostic boundary: an error screen still needs window controls. */}
+  <WindowTitleBar />
   <DiagnosticBoundary>
     <IconHints />
     <ClientRoot>
@@ -31,7 +35,8 @@ createRoot(document.getElementById("root")).render(
         <Workbench />
       </Suspense>
     </ClientRoot>
-  </DiagnosticBoundary>,
+  </DiagnosticBoundary>
+  </>,
 );
 
 window.addEventListener("hashchange", () => {
